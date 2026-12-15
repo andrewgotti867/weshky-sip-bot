@@ -25,22 +25,33 @@ import requests
 LIVE2SPORT_URL = "https://live2sport.com/api/v1/matches"
 
 def fetch_live_games(sport="basketball"):
-    """Pull upcoming games from Live2Sport (free, no key needed)."""
+    """Pull upcoming games from Live2Sport."""
     try:
-        params = {"sport": sport, "status": "prematch", "limit": 10}
-        r = requests.get(LIVE2SPORT_URL, params=params, timeout=10)
+        # Map common names
+        sport_map = {
+            "nfl": "football",
+            "nba": "basketball",
+            "mlb": "baseball",
+            "nhl": "hockey",
+            "soccer": "soccer",
+            "ufc": "mma",
+        }
+        api_sport = sport_map.get(sport.lower(), sport)
+        params = {"sport": api_sport, "status": "prematch", "limit": 15}
+        r = requests.get(LIVE2SPORT_URL, params=params, timeout=15)
         data = r.json()
-        matches = data.get("matches", data) if isinstance(data, dict) else data
+        matches = data.get("matches", []) if isinstance(data, dict) else data
         games = {}
-        for i, m in enumerate(matches[:8]):
-            home = m.get("home") or m.get("home_team") or "Home"
-            away = m.get("away") or m.get("away_team") or "Away"
+        for i, m in enumerate(matches[:10]):
+            home = m.get("home") or m.get("home_team") or "Team A"
+            away = m.get("away") or m.get("away_team") or "Team B"
+            if home == "Team A" and away == "Team B":
+                continue
             gid = f"{sport}_{i}"
-            # Default odds if none provided
             games[gid] = {
                 "sport": sport.upper(),
-                "team1": home,
-                "team2": away,
+                "team1": str(home)[:20],
+                "team2": str(away)[:20],
                 "odds1": -110,
                 "odds2": -110,
             }
@@ -49,9 +60,10 @@ def fetch_live_games(sport="basketball"):
         logger.error(f"Live2Sport error: {e}")
         return {}
 
-# Fallback games if API fails
-GAMES = fetch_live_games("basketball") or {
-    "nba_fallback": {"sport": "NBA", "team1": "Lakers", "team2": "Celtics", "odds1": -110, "odds2": -110},
+# Default games so something always shows
+GAMES = {
+    "nba1": {"sport": "NBA", "team1": "Lakers", "team2": "Celtics", "odds1": -110, "odds2": -110},
+    "nfl1": {"sport": "NFL", "team1": "Chiefs", "team2": "Bills", "odds1": -150, "odds2": +130},
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -194,14 +206,20 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(f"**Pay ${amount} with {coin}**\n\n`{address}`", parse_mode="Markdown")
 
     elif data.startswith("sport_"):
-        sport = data.split("_")[1].upper()
+        sport = data.split("_")[1]
+        # Try to load fresh games for this sport
+        fresh = fetch_live_games(sport)
+        if fresh:
+            GAMES.update(fresh)
         keyboard = []
         for gid, g in GAMES.items():
-            if g["sport"] == sport:
+            if g["sport"].lower() == sport:
                 label = f"{g['team1']} ({g['odds1']:+d}) vs {g['team2']} ({g['odds2']:+d})"
                 keyboard.append([InlineKeyboardButton(label, callback_data=f"game_{gid}")])
+        if not keyboard:
+            keyboard.append([InlineKeyboardButton("No games right now", callback_data="back")])
         keyboard.append([InlineKeyboardButton("⬅️ Back", callback_data="back")])
-        await query.message.edit_text(f"**{sport} Games:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        await query.message.edit_text(f"**{sport.upper()} Games:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
     elif data.startswith("game_"):
         gid = data[5:]
