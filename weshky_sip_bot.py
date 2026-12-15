@@ -53,19 +53,40 @@ def get_balance(user_id):
     conn.close()
     return float(row[0]) if row else 0.0
 
-def add_balance(user_id, amount):
+# Simple Cee-lo rooms
+cee_lo_rooms = {}  # room_id: {"players": [uid1, uid2], "bets": {}, "rolls": {}}
+
+def roll_cee_lo():
+    return sorted([random.randint(1, 6) for _ in range(3)], reverse=True)
+
+def cee_lo_score(dice):
+    # Basic scoring: triples win, 4-5-6 wins, 1-2-3 loses, pairs use the single
+    if dice[0] == dice[1] == dice[2]:
+        return 100 + dice[0]  # triple
+    if dice == [6, 5, 4]:
+        return 99
+    if dice == [3, 2, 1]:
+        return 0
+    if dice[0] == dice[1]:
+        return dice[2]
+    if dice[1] == dice[2]:
+        return dice[0]
+    return 1  # point
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    c.execute("INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)", (user_id,))
-    c.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
+    c.execute("UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+              (amount, user_id, amount))
+    ok = c.rowcount > 0
     conn.commit()
     conn.close()
+    return ok
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     bal = get_balance(user.id)
     keyboard = [
         [InlineKeyboardButton("📱 Get Number", callback_data="get_number")],
+        [InlineKeyboardButton("🎰 Casino", callback_data="casino")],
         [InlineKeyboardButton("💰 Balance", callback_data="balance"),
          InlineKeyboardButton("💳 Top Up", callback_data="topup")],
     ]
@@ -122,6 +143,117 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "After paying, send your TXID to the owner.",
                 parse_mode="Markdown"
             )
+
+    elif data == "casino":
+        keyboard = [
+            [InlineKeyboardButton("🪙 Coin Flip", callback_data="game_coin")],
+            [InlineKeyboardButton("🎲 Dice", callback_data="game_dice")],
+            [InlineKeyboardButton("🀄 Cee-lo", callback_data="game_ceelo")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="back")],
+        ]
+        await query.message.edit_text("🎰 Casino\nChoose a game:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif data == "game_ceelo":
+        keyboard = [
+            [InlineKeyboardButton("Create Room $5", callback_data="ceelo_create_5")],
+            [InlineKeyboardButton("Create Room $10", callback_data="ceelo_create_10")],
+            [InlineKeyboardButton("Join Room", callback_data="ceelo_join")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="casino")],
+        ]
+        await query.message.edit_text("🀄 Cee-lo\nPlay against someone:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif data.startswith("ceelo_create_"):
+        bet = float(data.split("_")[2])
+        if not deduct_balance(uid, bet):
+            await query.message.reply_text("Not enough balance.")
+            return
+        room_id = f"room_{uid}_{int(datetime.now().timestamp())}"
+        cee_lo_rooms[room_id] = {"players": [uid], "bet": bet, "rolls": {}}
+        await query.message.reply_text(
+            f"🀄 Room created!\nRoom ID: `{room_id}`\nBet: ${bet:.2f}\n\n"
+            "Share the Room ID with your opponent.",
+            parse_mode="Markdown"
+        )
+
+    elif data == "ceelo_join":
+        context.user_data["step"] = "join_ceelo"
+        await query.message.reply_text("Send the Room ID to join:")
+
+    elif data.startswith("ceelo_roll_"):
+        room_id = data[11:]
+        room = cee_lo_rooms.get(room_id)
+        if not room or uid not in room["players"]:
+            await query.message.reply_text("Invalid room.")
+            return
+        if uid in room["rolls"]:
+            await query.message.reply_text("You already rolled.")
+            return
+        dice = roll_cee_lo()
+        room["rolls"][uid] = dice
+        await query.message.reply_text(f"You rolled: {dice}")
+        if len(room["rolls"]) == 2:
+            # Both rolled, determine winner
+            p1, p2 = room["players"]
+            s1 = cee_lo_score(room["rolls"][p1])
+            s2 = cee_lo_score(room["rolls"][p2])
+            bet = room["bet"]
+            if s1 > s2:
+                add_balance(p1, bet * 2)
+                await query.message.reply_text(f"🎉 Player {p1} wins ${bet*2:.2f}!")
+            elif s2 > s1:
+                add_balance(p2, bet * 2)
+                await query.message.reply_text(f"🎉 Player {p2} wins ${bet*2:.2f}!")
+            else:
+                add_balance(p1, bet)
+                add_balance(p2, bet)
+                await query.message.reply_text("🤝 Tie! Bets returned.")
+            del cee_lo_rooms[room_id]
+
+    elif data == "game_coin":
+        keyboard = [
+            [InlineKeyboardButton("Heads $1", callback_data="flip_1_h"),
+             InlineKeyboardButton("Tails $1", callback_data="flip_1_t")],
+            [InlineKeyboardButton("Heads $5", callback_data="flip_5_h"),
+             InlineKeyboardButton("Tails $5", callback_data="flip_5_t")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="casino")],
+        ]
+        await query.message.edit_text("🪙 Coin Flip\nPick your bet:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif data.startswith("flip_"):
+        parts = data.split("_")
+        bet = float(parts[1])
+        choice = parts[2]
+        if not deduct_balance(uid, bet):
+            await query.message.reply_text("Not enough balance.")
+            return
+        result = random.choice(["h", "t"])
+        if result == choice:
+            win = bet * 2
+            add_balance(uid, win)
+            await query.message.reply_text(f"🎉 You won! +${win:.2f}\nBalance: ${get_balance(uid):.2f}")
+        else:
+            await query.message.reply_text(f"😔 You lost ${bet:.2f}\nBalance: ${get_balance(uid):.2f}")
+
+    elif data == "game_dice":
+        keyboard = [
+            [InlineKeyboardButton("Bet $1", callback_data="dice_1"),
+             InlineKeyboardButton("Bet $5", callback_data="dice_5")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="casino")],
+        ]
+        await query.message.edit_text("🎲 Dice\nRoll over 3 to win 2x:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif data.startswith("dice_"):
+        bet = float(data.split("_")[1])
+        if not deduct_balance(uid, bet):
+            await query.message.reply_text("Not enough balance.")
+            return
+        roll = random.randint(1, 6)
+        if roll > 3:
+            win = bet * 2
+            add_balance(uid, win)
+            await query.message.reply_text(f"🎲 Rolled {roll}! You won +${win:.2f}\nBalance: ${get_balance(uid):.2f}")
+        else:
+            await query.message.reply_text(f"🎲 Rolled {roll}. You lost ${bet:.2f}\nBalance: ${get_balance(uid):.2f}")
 
     elif data == "get_number":
         keyboard = [
@@ -197,12 +329,35 @@ async def addbal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except:
         await update.message.reply_text("Invalid input.")
 
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    text = update.message.text.strip()
+
+    if context.user_data.get("step") == "join_ceelo":
+        room = cee_lo_rooms.get(text)
+        if not room or len(room["players"]) >= 2:
+            await update.message.reply_text("Room not found or full.")
+            context.user_data["step"] = None
+            return
+        if not deduct_balance(uid, room["bet"]):
+            await update.message.reply_text("Not enough balance.")
+            return
+        room["players"].append(uid)
+        context.user_data["step"] = None
+        keyboard = [[InlineKeyboardButton("🎲 Roll", callback_data=f"ceelo_roll_{text}")]]
+        await update.message.reply_text(
+            f"Joined room! Bet: ${room['bet']:.2f}\nBoth players tap Roll.",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+        return
+
 def main():
     init_db()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("addbal", addbal))
     app.add_handler(CallbackQueryHandler(button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     print("Bot is running...")
     app.run_polling()
 
