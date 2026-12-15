@@ -78,17 +78,61 @@ def delete_account(user_id, account_id):
 # ==================== HANDLERS ====================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    keyboard = [
+        [InlineKeyboardButton("📞 Dial Now", callback_data="dial")],
+        [
+            InlineKeyboardButton("🌐 Routes", callback_data="routes"),
+            InlineKeyboardButton("⚙️ Settings", callback_data="settings"),
+        ],
+        [
+            InlineKeyboardButton("💰 Top Up", callback_data="topup"),
+            InlineKeyboardButton("👥 Refer & Earn", callback_data="refer"),
+        ],
+        [InlineKeyboardButton("📱 SMS", callback_data="sms"),
+         InlineKeyboardButton("🎧 Support", callback_data="support")],
+        [InlineKeyboardButton("👑 Plans", callback_data="plans")],
+    ]
+    reply_markup = InlineKeyboardMarkup(keyboard)
+
     text = (
-        f"👋 Welcome {user.first_name}!\n\n"
-        "This is a **SIP Account Manager Bot** (Weshky-style).\n\n"
-        "Commands:\n"
-        "/add – Add a new SIP account\n"
-        "/list – List your accounts\n"
-        "/delete – Delete an account\n"
-        "/help – Show help\n\n"
-        "⚠️ Note: Real calls require a SIP provider (Asterisk, FreeSWITCH, or a VoIP service)."
+        f"**Weshky SIP**\n"
+        f"Welcome back, {user.first_name or 'User'}\n\n"
+        f"💼 Balance  **$0.00**\n"
+        f"🌐 Route  VIP-Manual USA\n"
+        f"📋 Caller ID  Not set\n"
+        f"🔢 DTMF  Disabled\n"
+        f"# User ID  `{user.id}`"
     )
-    await update.message.reply_text(text, parse_mode="Markdown")
+
+    if update.message:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    else:
+        await update.callback_query.message.edit_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+
+async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data
+
+    if data == "dial":
+        await query.message.reply_text("📞 Dial feature coming soon.\nYou need a SIP provider connected to place real calls.")
+    elif data == "routes":
+        await query.message.reply_text("🌐 Available Routes:\n• VIP-Manual USA\n• Premium\n• Standard\n\n(More routes when SIP provider is connected)")
+    elif data == "settings":
+        await query.message.reply_text("⚙️ Settings\nUse /add to add a SIP account\nUse /list to view accounts")
+    elif data == "topup":
+        await query.message.reply_text("💰 Top Up\nBalance system coming soon.")
+    elif data == "refer":
+        await query.message.reply_text("👥 Refer & Earn\nComing soon.")
+    elif data == "sms":
+        await query.message.reply_text("📱 SMS feature coming soon.")
+    elif data == "support":
+        await query.message.reply_text("🎧 Support\nContact the admin or check /help")
+    elif data == "plans":
+        await query.message.reply_text("👑 Plans\nComing soon.")
+    elif data == "back":
+        await start(update, context)
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
@@ -201,6 +245,33 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     user_id = query.from_user.id
 
+    # Menu buttons
+    if data == "dial":
+        await query.message.reply_text("📞 Dial feature coming soon.\nYou need a SIP provider connected to place real calls.")
+        return
+    elif data == "routes":
+        await query.message.reply_text("🌐 Available Routes:\n• VIP-Manual USA\n• Premium\n• Standard")
+        return
+    elif data == "settings":
+        await query.message.reply_text("⚙️ Settings\nUse /add to add a SIP account\nUse /list to view accounts")
+        return
+    elif data == "topup":
+        await query.message.reply_text("💰 Top Up\nBalance system coming soon.")
+        return
+    elif data == "refer":
+        await query.message.reply_text("👥 Refer & Earn\nComing soon.")
+        return
+    elif data == "sms":
+        await query.message.reply_text("📱 SMS feature coming soon.")
+        return
+    elif data == "support":
+        await query.message.reply_text("🎧 Support\nType /help or contact admin.")
+        return
+    elif data == "plans":
+        await query.message.reply_text("👑 Plans\nComing soon.")
+        return
+
+    # Delete buttons
     if data == "del_cancel":
         await query.edit_message_text("Cancelled.")
         return
