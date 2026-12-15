@@ -95,7 +95,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     text = (
-        f"**Weshky SIP**\n"
+        f"**GRINCH LTE**\n"
         f"Welcome back, {user.first_name or 'User'}\n\n"
         f"💼 Balance  **$0.00**\n"
         f"🌐 Route  VIP-Manual USA\n"
