@@ -25,6 +25,13 @@ def init_db():
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            balance REAL DEFAULT 0,
+            created_at TEXT
+        )
+    """)
+    c.execute("""
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             phone TEXT,
@@ -34,6 +41,33 @@ def init_db():
     """)
     conn.commit()
     conn.close()
+
+def get_user_balance(user_id):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else 0.0
+
+def add_balance(user_id, amount):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("INSERT OR IGNORE INTO users (user_id, balance, created_at) VALUES (?, 0, ?)",
+              (user_id, datetime.now().isoformat()))
+    c.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
+    conn.commit()
+    conn.close()
+
+def deduct_balance(user_id, amount):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+              (amount, user_id, amount))
+    success = c.rowcount > 0
+    conn.commit()
+    conn.close()
+    return success
 
 def save_message(phone, message):
     conn = sqlite3.connect(DB_FILE)
@@ -69,17 +103,23 @@ def get_sms(number):
         return []
 
 # ==================== HANDLERS ====================
+NUMBER_PRICE = 0.50  # Price per number in USD
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    balance = get_user_balance(user.id)
     keyboard = [
         [InlineKeyboardButton("📱 Get Free Number", callback_data="menu_country")],
-        [InlineKeyboardButton("📩 Message Log", callback_data="log")],
+        [InlineKeyboardButton("💰 My Balance", callback_data="my_balance"),
+         InlineKeyboardButton("📩 Message Log", callback_data="log")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     text = (
-        "**GRINCH LTE**\n"
-        "Free SMS Receiver\n\n"
-        "Uses public temporary numbers.\n"
-        "Anyone can see messages on these numbers."
+        f"**GRINCH LTE**\n"
+        f"SMS Receiver\n\n"
+        f"Balance: **${balance:.2f}**\n"
+        f"Price per number: **${NUMBER_PRICE:.2f}**\n\n"
+        "Uses public temporary numbers."
     )
     if update.message:
         await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
@@ -102,6 +142,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.edit_text("Select country:", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif data.startswith("country_"):
+        user_id = query.from_user.id
+        balance = get_user_balance(user_id)
+        if balance < NUMBER_PRICE:
+            await query.message.reply_text(
+                f"Not enough balance.\n"
+                f"Your balance: ${balance:.2f}\n"
+                f"Price: ${NUMBER_PRICE:.2f}\n\n"
+                "Contact the owner to top up."
+            )
+            return
         country = data.split("_")[1]
         numbers = get_numbers(country)
         if not numbers:
@@ -117,11 +167,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.edit_text(f"Available numbers ({country}):", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif data.startswith("num_"):
+        user_id = query.from_user.id
+        if not deduct_balance(user_id, NUMBER_PRICE):
+            await query.message.reply_text("Not enough balance.")
+            return
         phone = data[4:]
         context.user_data["current_number"] = phone
         keyboard = [[InlineKeyboardButton("🔄 Check SMS", callback_data=f"check_{phone}")]]
         await query.message.reply_text(
             f"Number selected:\n`{phone}`\n\n"
+            f"${NUMBER_PRICE:.2f} deducted.\n"
             "Give this number to your client, then tap Check SMS.",
             reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown"
@@ -138,6 +193,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             await query.message.reply_text("No SMS yet on this number.")
 
+    elif data == "my_balance":
+        bal = get_user_balance(query.from_user.id)
+        await query.message.reply_text(f"💰 Your balance: ${bal:.2f}")
+
     elif data == "log":
         rows = get_messages()
         if not rows:
@@ -152,12 +211,28 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "back_start":
         await start(update, context)
 
+async def addbal_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        await update.message.reply_text("Only the owner can use this.")
+        return
+    if len(context.args) != 2:
+        await update.message.reply_text("Usage: /addbal <user_id> <amount>")
+        return
+    try:
+        uid = int(context.args[0])
+        amount = float(context.args[1])
+        add_balance(uid, amount)
+        await update.message.reply_text(f"Added ${amount:.2f} to user {uid}")
+    except:
+        await update.message.reply_text("Invalid user ID or amount.")
+
 def main():
     init_db()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("addbal", addbal_command))
     app.add_handler(CallbackQueryHandler(button_handler))
-    print("GRINCH LTE Free SMS Bot is running...")
+    print("GRINCH LTE SMS Bot is running...")
     app.run_polling()
 
 if __name__ == "__main__":
