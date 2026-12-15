@@ -70,7 +70,34 @@ def create_payment(user_id, amount):
     conn.close()
     return pid
 
-def mark_paid(pid, txid=""):
+def check_txid_on_chain(txid, coin):
+    """Basic check if TXID exists on the blockchain (free public APIs)."""
+    try:
+        if coin in ("BTC", "LTC"):
+            # BlockCypher free API
+            url = f"https://api.blockcypher.com/v1/{coin.lower()}/main/txs/{txid}"
+            r = requests.get(url, timeout=10)
+            if r.status_code == 200:
+                data = r.json()
+                return data.get("confirmations", 0) >= 1
+        elif coin == "ETH":
+            # Etherscan free API (no key needed for basic check)
+            url = f"https://api.etherscan.io/api?module=proxy&action=eth_getTransactionByHash&txhash={txid}"
+            r = requests.get(url, timeout=10)
+            if r.status_code == 200:
+                data = r.json()
+                return data.get("result") is not None
+        elif coin == "SOL":
+            # Solana public RPC
+            url = "https://api.mainnet-beta.solana.com"
+            payload = {"jsonrpc": "2.0", "id": 1, "method": "getTransaction", "params": [txid, {"encoding": "json"}]}
+            r = requests.post(url, json=payload, timeout=10)
+            if r.status_code == 200:
+                data = r.json()
+                return data.get("result") is not None
+    except Exception as e:
+        logger.error(f"Chain check error: {e}")
+    return False
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute("UPDATE payments SET status = 'paid', created_at = created_at WHERE id = ? AND status = 'pending'", (pid,))
@@ -423,26 +450,57 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         txid = update.message.text.strip()
         context.user_data["waiting_txid"] = None
 
-        # Mark as paid and notify owner
-        mark_paid(pid)
-        await update.message.reply_text(
-            f"✅ TXID received for Payment #{pid}.\n"
-            "Waiting for confirmation..."
-        )
-        try:
-            await context.bot.send_message(
-                chat_id=OWNER_ID,
-                text=(
-                    f"📨 **TXID Submitted**\n\n"
-                    f"Payment ID: `{pid}`\n"
-                    f"User ID: `{user_id}`\n"
-                    f"TXID: `{txid}`\n\n"
-                    f"Approve with:\n`/approve {pid}`"
-                ),
-                parse_mode="Markdown"
+        # Get payment info
+        payment = get_payment(pid)
+        if not payment:
+            await update.message.reply_text("Payment not found.")
+            return
+        _, amount, status = payment
+
+        # Try to auto-confirm on chain
+        # We need to know which coin — for now check common ones
+        confirmed = False
+        for coin in CRYPTO_WALLETS.keys():
+            if check_txid_on_chain(txid, coin):
+                confirmed = True
+                break
+
+        if confirmed:
+            if approve_payment(pid):
+                await update.message.reply_text(
+                    f"✅ Payment #{pid} confirmed on the blockchain!\n"
+                    f"${amount:.2f} has been added to your balance."
+                )
+                try:
+                    await context.bot.send_message(
+                        chat_id=OWNER_ID,
+                        text=f"✅ Auto-confirmed Payment #{pid} (TXID: `{txid}`)",
+                        parse_mode="Markdown"
+                    )
+                except:
+                    pass
+            else:
+                await update.message.reply_text("Payment already processed.")
+        else:
+            mark_paid(pid)
+            await update.message.reply_text(
+                f"TXID received for Payment #{pid}.\n"
+                "Could not auto-confirm yet. The owner will review it."
             )
-        except Exception as e:
-            logger.error(f"Notify failed: {e}")
+            try:
+                await context.bot.send_message(
+                    chat_id=OWNER_ID,
+                    text=(
+                        f"📨 **TXID Submitted** (needs review)\n\n"
+                        f"Payment ID: `{pid}`\n"
+                        f"User ID: `{user_id}`\n"
+                        f"TXID: `{txid}`\n\n"
+                        f"Approve with:\n`/approve {pid}`"
+                    ),
+                    parse_mode="Markdown"
+                )
+            except Exception as e:
+                logger.error(f"Notify failed: {e}")
         return
 
 def main():
