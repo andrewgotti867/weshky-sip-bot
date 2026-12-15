@@ -19,10 +19,11 @@ API_BASE = "https://getvirtualphonenumber.com/api/v1"
 NUMBER_PRICE = 0.50
 
 CRYPTO_WALLETS = {
-    "BTC": "bc1qyourbitcoinaddresshere",
+    "BTC": "32oE7hRJDreYWgYzz58KxozCuxJkcbipbu",
+    "SOL": "9BbAnicRLpzWfDH9Z2qmD9DLHNKvDLQ5s6PiU69yEWrB",
+    "LTC": "LSfUxNRwZBNwcYayqVBLVmSJG3YaJKN1Af",
     "ETH": "0xYourEthereumAddressHere",
     "USDT_TRC20": "TYourTronAddressHere",
-    "LTC": "ltc1qyourlitecoinaddresshere",
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -39,6 +40,15 @@ def init_db():
         )
     """)
     c.execute("""
+        CREATE TABLE IF NOT EXISTS payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            amount REAL,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT
+        )
+    """)
+    c.execute("""
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             phone TEXT,
@@ -48,6 +58,34 @@ def init_db():
     """)
     conn.commit()
     conn.close()
+
+def create_payment(user_id, amount):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute(
+        "INSERT INTO payments (user_id, amount, status, created_at) VALUES (?, ?, 'pending', ?)",
+        (user_id, amount, datetime.now().isoformat())
+    )
+    pid = c.lastrowid
+    conn.commit()
+    conn.close()
+    return pid
+
+def approve_payment(pid):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT user_id, amount, status FROM payments WHERE id = ?", (pid,))
+    row = c.fetchone()
+    if not row or row[2] != "pending":
+        conn.close()
+        return False
+    user_id, amount = row[0], row[1]
+    c.execute("UPDATE payments SET status = 'approved' WHERE id = ?", (pid,))
+    c.execute("INSERT OR IGNORE INTO users (user_id, balance) VALUES (?, 0)", (user_id,))
+    c.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))
+    conn.commit()
+    conn.close()
+    return True
 
 def get_balance(user_id):
     conn = sqlite3.connect(DB_FILE)
@@ -136,10 +174,67 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.message.reply_text(f"💰 Your balance: **${bal:.2f}**", parse_mode="Markdown")
 
     elif data == "topup":
-        text = "**Top Up with Crypto**\n\nSend to one of these addresses, then message the owner with your User ID and TXID:\n\n"
-        for coin, addr in CRYPTO_WALLETS.items():
-            text += f"**{coin}**\n`{addr}`\n\n"
+        keyboard = [
+            [InlineKeyboardButton("$5", callback_data="top_5"),
+             InlineKeyboardButton("$10", callback_data="top_10")],
+            [InlineKeyboardButton("$20", callback_data="top_20"),
+             InlineKeyboardButton("$50", callback_data="top_50")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="back")],
+        ]
+        await query.message.edit_text(
+            "Select amount to top up:",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+    elif data.startswith("top_"):
+        amount = float(data.split("_")[1])
+        context.user_data["pending_amount"] = amount
+        keyboard = []
+        for coin in CRYPTO_WALLETS.keys():
+            keyboard.append([InlineKeyboardButton(coin, callback_data=f"pay_{coin}_{amount}")])
+        keyboard.append([InlineKeyboardButton("⬅️ Back", callback_data="topup")])
+        await query.message.edit_text(
+            f"Amount: **${amount:.2f}**\n\nSelect which crypto you will pay with:",
+            reply_markup=InlineKeyboardMarkup(keyboard),
+            parse_mode="Markdown"
+        )
+
+    elif data.startswith("pay_"):
+        parts = data.split("_")
+        coin = parts[1]
+        amount = float(parts[2])
+        address = CRYPTO_WALLETS.get(coin, "Unknown")
+        pid = create_payment(user_id, amount)
+
+        text = (
+            f"**Payment Request #{pid}**\n"
+            f"Amount: **${amount:.2f}**\n"
+            f"Crypto: **{coin}**\n"
+            f"Status: **Pending Approval**\n\n"
+            f"Send **${amount:.2f}** worth of {coin} to:\n"
+            f"`{address}`\n\n"
+            f"After you pay, reply with your TXID.\n"
+            f"Payment ID: `{pid}`"
+        )
         await query.message.reply_text(text, parse_mode="Markdown")
+
+        # Notify owner
+        try:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=(
+                    f"💰 **New Payment Request**\n\n"
+                    f"Payment ID: `{pid}`\n"
+                    f"User ID: `{user_id}`\n"
+                    f"Amount: **${amount:.2f}**\n"
+                    f"Crypto: **{coin}**\n"
+                    f"Status: Pending\n\n"
+                    f"Approve with:\n`/approve {pid}`"
+                ),
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            logger.error(f"Could not notify owner: {e}")
 
     elif data == "menu_country":
         keyboard = [
@@ -213,11 +308,28 @@ async def addbal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         await update.message.reply_text("Invalid input.")
 
+async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        await update.message.reply_text("Owner only.")
+        return
+    if len(context.args) != 1:
+        await update.message.reply_text("Usage: /approve <payment_id>")
+        return
+    try:
+        pid = int(context.args[0])
+        if approve_payment(pid):
+            await update.message.reply_text(f"✅ Payment #{pid} approved. Balance added.")
+        else:
+            await update.message.reply_text(f"Could not approve #{pid} (already approved or not found).")
+    except Exception:
+        await update.message.reply_text("Invalid payment ID.")
+
 def main():
     init_db()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("addbal", addbal))
+    app.add_handler(CommandHandler("approve", approve_cmd))
     app.add_handler(CallbackQueryHandler(button))
     print("GRINCH LTE Bot is running...")
     app.run_polling()
