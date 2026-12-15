@@ -9,7 +9,7 @@ import requests
 import sqlite3
 from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
 
 # ==================== CONFIG ====================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9030061048:AAHghgMLMLexExfhPldfdNskq3gLkfBJ1wM")
@@ -23,7 +23,6 @@ CRYPTO_WALLETS = {
     "SOL": "9BbAnicRLpzWfDH9Z2qmD9DLHNKvDLQ5s6PiU69yEWrB",
     "LTC": "LSfUxNRwZBNwcYayqVBLVmSJG3YaJKN1Af",
     "ETH": "0xYourEthereumAddressHere",
-    "USDT_TRC20": "TYourTronAddressHere",
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -71,7 +70,23 @@ def create_payment(user_id, amount):
     conn.close()
     return pid
 
-def approve_payment(pid):
+def mark_paid(pid, txid=""):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("UPDATE payments SET status = 'paid', created_at = created_at WHERE id = ? AND status = 'pending'", (pid,))
+    # Store TXID in a simple way (you can expand the table later)
+    ok = c.rowcount > 0
+    conn.commit()
+    conn.close()
+    return ok
+
+def get_payment(pid):
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT user_id, amount, status FROM payments WHERE id = ?", (pid,))
+    row = c.fetchone()
+    conn.close()
+    return row
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
     c.execute("SELECT user_id, amount, status FROM payments WHERE id = ?", (pid,))
@@ -179,12 +194,17 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
              InlineKeyboardButton("$10", callback_data="top_10")],
             [InlineKeyboardButton("$20", callback_data="top_20"),
              InlineKeyboardButton("$50", callback_data="top_50")],
+            [InlineKeyboardButton("✏️ Custom Amount", callback_data="custom_amount")],
             [InlineKeyboardButton("⬅️ Back", callback_data="back")],
         ]
         await query.message.edit_text(
             "Select amount to top up:",
             reply_markup=InlineKeyboardMarkup(keyboard)
         )
+
+    elif data == "custom_amount":
+        context.user_data["step"] = "custom_amount"
+        await query.message.reply_text("Send the amount you want to top up (example: 15 or 25.50):")
 
     elif data.startswith("top_"):
         amount = float(data.split("_")[1])
@@ -206,17 +226,21 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         address = CRYPTO_WALLETS.get(coin, "Unknown")
         pid = create_payment(user_id, amount)
 
+        # Coinbase payment link (user can pay via Coinbase)
+        coinbase_link = f"https://commerce.coinbase.com/checkout?address={address}&amount={amount}&currency={coin}"
+
         text = (
             f"**Payment Request #{pid}**\n"
             f"Amount: **${amount:.2f}**\n"
             f"Crypto: **{coin}**\n"
             f"Status: **Pending Approval**\n\n"
-            f"Send **${amount:.2f}** worth of {coin} to:\n"
-            f"`{address}`\n\n"
+            f"Pay with Coinbase:\n{coinbase_link}\n\n"
+            f"Or send manually to:\n`{address}`\n\n"
             f"After you pay, reply with your TXID.\n"
             f"Payment ID: `{pid}`"
         )
-        await query.message.reply_text(text, parse_mode="Markdown")
+        keyboard = [[InlineKeyboardButton("✅ I Paid", callback_data=f"paid_{pid}")]]
+        await query.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
         # Notify owner
         try:
@@ -290,8 +314,32 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "log":
         await query.message.reply_text("Message log coming soon.")
 
+    elif data.startswith("paid_"):
+        pid = int(data.split("_")[1])
+        context.user_data["waiting_txid"] = pid
+        await query.message.reply_text(
+            f"Payment #{pid} marked as paid.\n\n"
+            "Now send your **TXID** (transaction hash) so the bot can confirm it."
+        )
+
     elif data == "back":
-        await start(update, context)
+        # Return to main menu
+        balance = get_balance(user_id)
+        keyboard = [
+            [InlineKeyboardButton("📱 Get Number", callback_data="menu_country")],
+            [
+                InlineKeyboardButton("💰 Balance", callback_data="balance"),
+                InlineKeyboardButton("💳 Top Up", callback_data="topup"),
+            ],
+            [InlineKeyboardButton("📩 Message Log", callback_data="log")],
+        ]
+        text = (
+            f"**GRINCH LTE**\n\n"
+            f"Balance: **${balance:.2f}**\n"
+            f"Price: **${NUMBER_PRICE:.2f}** per number\n\n"
+            "Select an option below."
+        )
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
 async def addbal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
@@ -308,7 +356,27 @@ async def addbal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         await update.message.reply_text("Invalid input.")
 
-async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def get_pending_payments():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute("SELECT id, user_id, amount FROM payments WHERE status = 'pending'")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+async def check_payments_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        await update.message.reply_text("Owner only.")
+        return
+    pending = get_pending_payments()
+    if not pending:
+        await update.message.reply_text("No pending payments.")
+        return
+    text = "**Pending Payments:**\n\n"
+    for pid, uid, amt in pending:
+        text += f"#{pid} — User `{uid}` — ${amt:.2f}\n"
+    text += "\nApprove with /approve <id>"
+    await update.message.reply_text(text, parse_mode="Markdown")
     if update.effective_user.id != OWNER_ID:
         await update.message.reply_text("Owner only.")
         return
@@ -324,13 +392,68 @@ async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception:
         await update.message.reply_text("Invalid payment ID.")
 
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+
+    # Custom amount
+    if context.user_data.get("step") == "custom_amount":
+        try:
+            amount = float(update.message.text.strip())
+            if amount < 1:
+                await update.message.reply_text("Minimum is $1.")
+                return
+            context.user_data["pending_amount"] = amount
+            context.user_data["step"] = None
+            keyboard = []
+            for coin in CRYPTO_WALLETS.keys():
+                keyboard.append([InlineKeyboardButton(coin, callback_data=f"pay_{coin}_{amount}")])
+            keyboard.append([InlineKeyboardButton("⬅️ Back", callback_data="topup")])
+            await update.message.reply_text(
+                f"Amount: **${amount:.2f}**\n\nSelect which crypto you will pay with:",
+                reply_markup=InlineKeyboardMarkup(keyboard),
+                parse_mode="Markdown"
+            )
+        except ValueError:
+            await update.message.reply_text("Please send a valid number (example: 15).")
+        return
+
+    # TXID submission
+    if context.user_data.get("waiting_txid"):
+        pid = context.user_data["waiting_txid"]
+        txid = update.message.text.strip()
+        context.user_data["waiting_txid"] = None
+
+        # Mark as paid and notify owner
+        mark_paid(pid)
+        await update.message.reply_text(
+            f"✅ TXID received for Payment #{pid}.\n"
+            "Waiting for confirmation..."
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=(
+                    f"📨 **TXID Submitted**\n\n"
+                    f"Payment ID: `{pid}`\n"
+                    f"User ID: `{user_id}`\n"
+                    f"TXID: `{txid}`\n\n"
+                    f"Approve with:\n`/approve {pid}`"
+                ),
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            logger.error(f"Notify failed: {e}")
+        return
+
 def main():
     init_db()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("addbal", addbal))
     app.add_handler(CommandHandler("approve", approve_cmd))
+    app.add_handler(CommandHandler("pending", check_payments_cmd))
     app.add_handler(CallbackQueryHandler(button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     print("GRINCH LTE Bot is running...")
     app.run_polling()
 
