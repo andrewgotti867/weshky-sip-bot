@@ -103,7 +103,13 @@ def get_sms(number):
         return []
 
 # ==================== HANDLERS ====================
-NUMBER_PRICE = 0.50  # Price per number in USD
+# Crypto wallets (change these to your own)
+CRYPTO_WALLETS = {
+    "BTC": "bc1qyourbitcoinaddresshere",
+    "ETH": "0xYourEthereumAddressHere",
+    "USDT_TRC20": "TYourTronAddressHere",
+    "LTC": "ltc1qyourlitecoinaddresshere",
+}
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -111,7 +117,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     keyboard = [
         [InlineKeyboardButton("📱 Get Free Number", callback_data="menu_country")],
         [InlineKeyboardButton("💰 My Balance", callback_data="my_balance"),
-         InlineKeyboardButton("📩 Message Log", callback_data="log")],
+         InlineKeyboardButton("💳 Top Up", callback_data="topup")],
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     text = (
@@ -192,6 +198,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(f"📩 Latest SMS:\n`{text}`", parse_mode="Markdown")
         else:
             await query.message.reply_text("No SMS yet on this number.")
+
+    elif data == "topup":
+        text = "**Top Up with Crypto**\n\nSend payment to one of these addresses, then contact the owner with your TXID:\n\n"
+        for coin, address in CRYPTO_WALLETS.items():
+            text += f"**{coin}**\n`{address}`\n\n"
+        text += "After payment, send the owner your User ID and TXID so they can add your balance."
+        await query.message.reply_text(text, parse_mode="Markdown")
 
     elif data == "my_balance":
         bal = get_user_balance(query.from_user.id)
