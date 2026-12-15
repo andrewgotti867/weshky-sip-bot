@@ -2,12 +2,25 @@
 GRINCH LTE Bot - Clean working version
 """
 
-import os
-import logging
-import sqlite3
-from datetime import datetime
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+import requests
+
+API_BASE = "https://getvirtualphonenumber.com/api/v1"
+
+def fetch_numbers(country="US"):
+    try:
+        r = requests.get(f"{API_BASE}/numbers?country={country}", timeout=10)
+        data = r.json()
+        return data.get("numbers", []) if isinstance(data, dict) else []
+    except:
+        return []
+
+def fetch_sms(number):
+    try:
+        r = requests.get(f"{API_BASE}/sms?number={number}&limit=5", timeout=10)
+        data = r.json()
+        return data.get("sms", []) if isinstance(data, dict) else []
+    except:
+        return []
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9030061048:AAHghgMLMLexExfhPldfdNskq3gLkfBJ1wM")
 OWNER_ID = 6299396633
@@ -18,6 +31,7 @@ CRYPTO_WALLETS = {
     "BTC": "32oE7hRJDreYWgYzz58KxozCuxJkcbipbu",
     "SOL": "9BbAnicRLpzWfDH9Z2qmD9DLHNKvDLQ5s6PiU69yEWrB",
     "LTC": "LSfUxNRwZBNwcYayqVBLVmSJG3YaJKN1Af",
+    "CASHAPP": "https://cash.app/$acegotti20",
 }
 
 logging.basicConfig(level=logging.INFO)
@@ -90,13 +104,80 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         coin = parts[1]
         amount = parts[2]
         address = CRYPTO_WALLETS.get(coin, "")
+
+        if coin == "CASHAPP":
+            await query.message.reply_text(
+                f"**Pay ${amount} with Cash App**\n\n"
+                f"Send to:\n{address}\n\n"
+                "After paying, send a screenshot to the owner.",
+                parse_mode="Markdown"
+            )
+        else:
+            # Crypto with address + quick links
+            links = f"Coinbase: https://commerce.coinbase.com/checkout?address={address}"
+            await query.message.reply_text(
+                f"**Pay ${amount} with {coin}**\n\n"
+                f"Address:\n`{address}`\n\n"
+                f"**Pay via:**\n{links}\n\n"
+                "After paying, send your TXID to the owner.",
+                parse_mode="Markdown"
+            )
+
+    elif data == "get_number":
+        keyboard = [
+            [InlineKeyboardButton("🇺🇸 USA", callback_data="c_US"),
+             InlineKeyboardButton("🇬🇧 UK", callback_data="c_GB")],
+            [InlineKeyboardButton("🇨🇦 Canada", callback_data="c_CA"),
+             InlineKeyboardButton("🇩🇪 Germany", callback_data="c_DE")],
+            [InlineKeyboardButton("⬅️ Back", callback_data="back")],
+        ]
+        await query.message.edit_text("Select country:", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif data.startswith("c_"):
+        if get_balance(uid) < NUMBER_PRICE:
+            await query.message.reply_text(f"Not enough balance.\nBalance: ${get_balance(uid):.2f}")
+            return
+        country = data[2:]
+        numbers = fetch_numbers(country)
+        if not numbers:
+            await query.message.reply_text("No numbers available.")
+            return
+        keyboard = []
+        for n in numbers[:5]:
+            phone = n.get("number") or n.get("phone") or ""
+            if phone:
+                keyboard.append([InlineKeyboardButton(phone, callback_data=f"n_{phone}")])
+        keyboard.append([InlineKeyboardButton("⬅️ Back", callback_data="get_number")])
+        await query.message.edit_text(f"Numbers ({country}):", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif data.startswith("n_"):
+        phone = data[2:]
+        # Deduct balance
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("UPDATE users SET balance = balance - ? WHERE user_id = ? AND balance >= ?",
+                  (NUMBER_PRICE, uid, NUMBER_PRICE))
+        if c.rowcount == 0:
+            conn.close()
+            await query.message.reply_text("Not enough balance.")
+            return
+        conn.commit()
+        conn.close()
+        keyboard = [[InlineKeyboardButton("🔄 Check SMS", callback_data=f"s_{phone}")]]
         await query.message.reply_text(
-            f"Send ${amount} of {coin} to:\n`{address}`\n\nThen message the owner with your TXID.",
+            f"✅ Number: `{phone}`\n${NUMBER_PRICE:.2f} deducted.",
+            reply_markup=InlineKeyboardMarkup(keyboard),
             parse_mode="Markdown"
         )
 
-    elif data == "get_number":
-        await query.message.reply_text("Number feature coming soon.")
+    elif data.startswith("s_"):
+        phone = data[2:]
+        msgs = fetch_sms(phone)
+        if msgs:
+            text = msgs[0].get("text") or msgs[0].get("message") or "No text"
+            await query.message.reply_text(f"📩 SMS:\n`{text}`", parse_mode="Markdown")
+        else:
+            await query.message.reply_text("No SMS yet.")
 
     elif data == "back":
         await start(update, context)
